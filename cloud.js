@@ -42,7 +42,7 @@ const P = {
   ping: () => doc(db, 'users', uid, 'meta', 'ping_' + DEV),
 };
 
-const LOCAL_ONLY = ['logs', 'live', 'dirty', 'delLogs', 'syncedAt', 'lastBackup'];
+const LOCAL_ONLY = ['logs', 'live', 'free', 'dirty', 'delLogs', 'syncedAt', 'lastBackup']; // « free » : une Roue libre en cours reste sur l'appareil qui la fait
 function core(S) { const o = {}; Object.keys(S).forEach((k) => { if (LOCAL_ONLY.indexOf(k) < 0) o[k] = S[k]; }); return o; }
 function cleanLog(l) { const o = Object.assign({}, l); delete o.sync; return o; }
 function status(st, extra) { A.status(Object.assign({ state: st, email }, extra || {})); }
@@ -128,7 +128,7 @@ async function firstSync() {
 function applyRemote(S, r) {
   let c;
   try { c = JSON.parse(r.json); } catch (e) { return; }
-  const keep = { logs: S.logs, live: S.live, delLogs: S.delLogs || [], lastBackup: S.lastBackup, syncedAt: Date.now() };
+  const keep = { logs: S.logs, live: S.live, free: S.free || null, delLogs: S.delLogs || [], lastBackup: S.lastBackup, syncedAt: Date.now() };
   Object.keys(S).forEach((k) => { if (LOCAL_ONLY.indexOf(k) < 0) delete S[k]; });
   Object.assign(S, c, keep, { updatedAt: r.updatedAt, dirty: false });
 }
@@ -250,7 +250,7 @@ function listen() {
   unsubs.push(onSnapshot(P.state(), (snap) => {
     if (!snap.exists() || snap.metadata.hasPendingWrites) return;
     const r = snap.data(), S = A.get();
-    if (r.device === DEV || S.dirty || S.live) return;
+    if (r.device === DEV || S.dirty || S.live || S.free) return;
     if (r.updatedAt > (S.updatedAt || 0)) { applyRemote(S, r); A.replace(S); }
   }, () => {}));
   unsubs.push(onSnapshot(P.logs(), (qs) => {
