@@ -43,7 +43,7 @@ const P = {
   ping: () => doc(db, 'users', uid, 'meta', 'ping_' + DEV),
 };
 
-const LOCAL_ONLY = ['logs', 'live', 'free', 'dirty', 'delLogs', 'syncedAt', 'lastBackup']; // « free » : une Roue libre en cours reste sur l'appareil qui la fait
+const LOCAL_ONLY = ['logs', 'live', 'free', 'resume', 'dirty', 'delLogs', 'syncedAt', 'lastBackup']; // « free » : une Roue libre en cours reste sur l'appareil qui la fait
 function core(S) { const o = {}; Object.keys(S).forEach((k) => { if (LOCAL_ONLY.indexOf(k) < 0) o[k] = S[k]; }); return o; }
 function cleanLog(l) { const o = Object.assign({}, l); delete o.sync; return o; }
 function status(st, extra) { A.status(Object.assign({ state: st, email }, extra || {})); }
@@ -129,7 +129,7 @@ async function firstSync() {
 function applyRemote(S, r) {
   let c;
   try { c = JSON.parse(r.json); } catch (e) { return; }
-  const keep = { logs: S.logs, live: S.live, free: S.free || null, delLogs: S.delLogs || [], lastBackup: S.lastBackup, syncedAt: Date.now() };
+  const keep = { logs: S.logs, live: S.live, free: S.free || null, resume: S.resume || null, delLogs: S.delLogs || [], lastBackup: S.lastBackup, syncedAt: Date.now() };
   Object.keys(S).forEach((k) => { if (LOCAL_ONLY.indexOf(k) < 0) delete S[k]; });
   Object.assign(S, c, keep, { updatedAt: r.updatedAt, dirty: false });
 }
