@@ -38,6 +38,7 @@ const P = {
   ideas: () => collection(db, 'users', uid, 'ideas'),
   idea: (id) => doc(db, 'users', uid, 'ideas', id),
   backup: (k) => doc(db, 'users', uid, 'backups', k),
+  backups: () => collection(db, 'users', uid, 'backups'),
   live: () => doc(db, 'users', uid, 'meta', 'live'),
   ping: () => doc(db, 'users', uid, 'meta', 'ping_' + DEV),
 };
@@ -114,7 +115,7 @@ async function firstSync() {
     const r = snap.data();
     // Appareil jamais synchronisé : le cloud fait foi pour le programme et les réglages.
     const adopt = !S.syncedAt || (!S.dirty && r.updatedAt > (S.updatedAt || 0)) || (S.dirty && r.updatedAt > (S.updatedAt || 0) && r.device !== DEV);
-    if (adopt) applyRemote(S, r);
+    if (adopt) { if (S.syncedAt && A.snap) A.snap('avant synchronisation'); applyRemote(S, r); }
     else S.dirty = true;
   } else {
     S.dirty = true;
@@ -161,8 +162,8 @@ async function push(force) {
     pend.forEach((l) => ops.push(['set', P.log(l.id), { json: JSON.stringify(cleanLog(l)), date: l.date, name: l.name || '', updatedAt: Date.now() }]));
     const dels = (S.delLogs || []).slice();
     dels.forEach((id) => ops.push(['del', P.log(id)]));
-    // Sauvegarde complète une fois par semaine (copie de secours en plus des données vivantes).
-    const wk = A.weekKey();
+    // Copie de sécurité complète : une par jour et par appareil, jamais réécrite (un appareil en retard ne peut pas écraser la bonne).
+    const wk = A.dayKey() + '_' + DEV;
     let bk = false;
     if (S.lastBackup !== wk) {
       const j = JSON.stringify({ core: core(S), logs: S.logs.map(cleanLog) });
@@ -177,7 +178,7 @@ async function push(force) {
     if (S2.updatedAt === u0) S2.dirty = false;
     pend.forEach((l) => { l.sync = 1; });
     S2.delLogs = (S2.delLogs || []).filter((id) => dels.indexOf(id) < 0);
-    if (bk) S2.lastBackup = wk;
+    if (bk) { S2.lastBackup = wk; pruneBackups().catch(() => {}); }
     S2.syncedAt = Date.now();
     A.saveLocal();
     await pushIdeas();
@@ -251,7 +252,7 @@ function listen() {
     if (!snap.exists() || snap.metadata.hasPendingWrites) return;
     const r = snap.data(), S = A.get();
     if (r.device === DEV || S.dirty || S.live || S.free) return;
-    if (r.updatedAt > (S.updatedAt || 0)) { applyRemote(S, r); A.replace(S); }
+    if (r.updatedAt > (S.updatedAt || 0)) { if (A.snap) A.snap('avant synchronisation'); applyRemote(S, r); A.replace(S); }
   }, () => {}));
   unsubs.push(onSnapshot(P.logs(), (qs) => {
     if (qs.metadata.hasPendingWrites) return;
@@ -271,4 +272,33 @@ export async function delIdea(id) {
   if (!uid) return;
   const { deleteDoc } = await import('https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js');
   await deleteDoc(P.idea(id));
+}
+
+/* Copies de sécurité : on garde 14 jours de copies quotidiennes, et celle du lundi pendant 6 mois. */
+function bkDate(id) { return String(id).slice(0, 10); }
+async function pruneBackups() {
+  const qs = await getDocs(P.backups());
+  const now = Date.now(), del = [];
+  qs.forEach((d) => {
+    const t = Date.parse(bkDate(d.id) + 'T12:00:00');
+    if (isNaN(t)) return;
+    const age = (now - t) / 864e5, monday = new Date(t).getDay() === 1;
+    if (age > 180 || (age > 14 && !monday)) del.push(d.id);
+  });
+  for (let i = 0; i < del.length; i += 400) {
+    const b = writeBatch(db);
+    del.slice(i, i + 400).forEach((id) => b.delete(P.backup(id)));
+    await b.commit();
+  }
+}
+export async function listBackups() {
+  if (!uid) return [];
+  const qs = await getDocs(P.backups()), out = [];
+  qs.forEach((d) => { const x = d.data(); out.push({ id: d.id, date: bkDate(d.id), at: x.at || 0, v: x.v || '', size: (x.json || '').length, here: String(d.id).slice(11) === DEV }); });
+  return out.sort((a, b) => (b.at || 0) - (a.at || 0));
+}
+export async function getBackup(id) {
+  if (!uid) return null;
+  const d = await getDoc(P.backup(id));
+  return d.exists() ? JSON.parse(d.data().json) : null;
 }

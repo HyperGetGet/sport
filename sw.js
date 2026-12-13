@@ -1,5 +1,5 @@
 /* Mon Sport : fonctionnement hors connexion */
-const VERSION = 'sport-v0.12.0';
+const VERSION = 'sport-v0.13.0';
 const FILES = ['./', 'index.html', 'cloud.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 const SDK = 'https://www.gstatic.com/firebasejs/';
 
@@ -10,7 +10,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== VERSION && k !== 'sport-sdk').map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('sport-') && k !== VERSION && k !== 'sport-sdk') /* uniquement les caches de Mon Sport : Budget et Le Saint Lait partagent la même adresse */.map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
