@@ -7,7 +7,7 @@ import {
   onAuthStateChanged, signOut as fbSignOut,
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 import {
-  initializeFirestore, doc, getDoc, getDocs, collection, onSnapshot, writeBatch, setDoc, serverTimestamp, getDocFromServer,
+  initializeFirestore, runTransaction, getDocsFromServer, doc, getDoc, getDocs, collection, onSnapshot, writeBatch, setDoc, serverTimestamp, getDocFromServer,
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 
 const CFG = {
@@ -43,9 +43,6 @@ const P = {
   ping: () => doc(db, 'users', uid, 'meta', 'ping_' + DEV),
 };
 
-const LOCAL_ONLY = ['logs', 'live', 'free', 'resume', 'dirty', 'delLogs', 'syncedAt', 'lastBackup']; // « free » : une Roue libre en cours reste sur l'appareil qui la fait
-function core(S) { const o = {}; Object.keys(S).forEach((k) => { if (LOCAL_ONLY.indexOf(k) < 0) o[k] = S[k]; }); return o; }
-function cleanLog(l) { const o = Object.assign({}, l); delete o.sync; return o; }
 function status(st, extra) { A.status(Object.assign({ state: st, email }, extra || {})); }
 function errText(e) {
   const c = (e && e.code) || '';
@@ -56,26 +53,63 @@ function errText(e) {
   return (e && e.message) || String(e);
 }
 
+let generation=0, premiere=true, relireLogs=true, aRelancer=false, ecoute=false;
+let arbitrage=null, origineLocale=null;
+function sessionValide(g) {
+  return !!uid && g===generation && !A.bloque() && (!A.get().cloudOwner || A.get().cloudOwner===uid);
+}
+function verifierSession(g) {
+  if(!sessionValide(g)) throw new Error('Synchronisation interrompue');
+}
+function relire() { relireLogs=true; schedule(200); }
+function changerCompte(u) {
+  const g=++generation;
+  clearTimeout(timer);clearTimeout(liveTimer);liveLast='';
+  unsubs.forEach(f=>f());unsubs=[];
+  ecoute=false;premiere=true;relireLogs=true;arbitrage=null;A.etatConflit(null);
+  uid=u?.uid || null;email=u?.email || '';
+  if(!uid){status('off');return}
+  if(A.get().cloudOwner && A.get().cloudOwner!==uid){
+    status('err',{msg:'Cet appareil est lié à un autre compte. Déconnecte-toi puis utilise le compte initial.'});
+    return;
+  }
+  if(!A.ecran()&&!A.get().cloudOwner){
+    A.get().cloudOwner=uid;
+    if(!A.saveLocal())return;
+  }
+  origineLocale=!A.get().dirty?copier(A.partage(A.get())):null;
+  status('sync');
+  A.ready?.();
+  push(g);
+}
+
+// Secours au démarrage : lecture seule, sans lancer les écouteurs ni la synchronisation.
+let secours=null;
+export async function copiesSecours(){
+  if(!secours){
+    const app=initializeApp(CFG),a=getAuth(app);
+    a.languageCode='fr';
+    secours={a,base:initializeFirestore(app,{})};
+  }
+  const {a,base}=secours;
+  await a.authStateReady();
+  const u=a.currentUser;
+  if(!u)return {connecter:()=>signInWithPopup(a,new GoogleAuthProvider())};
+  const liste=await getDocsFromServer(collection(base,'users',u.uid,'backups')),copies=[];
+  if(a.currentUser?.uid!==u.uid)throw Error('Compte modifié');
+  liste.forEach(d=>copies.push(d.data()));
+  return {uid:u.uid,email:u.email||'Google',copies};
+}
+
 export function start(api) {
-  A = api;
-  const app = initializeApp(CFG);
-  auth = getAuth(app);
-  auth.languageCode = 'fr';
-  db = initializeFirestore(app, {});
-  getRedirectResult(auth).catch((e) => status('err', { msg: errText(e) }));
-  onAuthStateChanged(auth, (u) => {
-    unsubs.forEach((f) => f()); unsubs = [];
-    if (u) {
-      uid = u.uid; email = u.email || '';
-      status('sync');
-      firstSync().then(listen).then(() => A.ready && A.ready()).catch((e) => status('err', { msg: errText(e) }));
-    } else {
-      uid = null; email = '';
-      status('off');
-    }
-  });
-  window.addEventListener('online', () => schedule(200));
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') schedule(300); });
+  A=api;
+  const app=initializeApp(CFG);
+  auth=getAuth(app);auth.languageCode='fr';
+  db=initializeFirestore(app,{});
+  getRedirectResult(auth).catch(e=>status('err',{msg:errText(e)}));
+  onAuthStateChanged(auth,changerCompte);
+  window.addEventListener('online',relire);
+  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')relire()});
 }
 
 export function signIn() {
@@ -88,119 +122,279 @@ export function signIn() {
     throw e;
   });
 }
-
 export function signOut() { return fbSignOut(auth); }
-
-export function schedule(ms) {
-  if (!uid) return;
+export function schedule(ms=1500) {
+  if(!sessionValide(generation))return;
   clearTimeout(timer);
-  timer = setTimeout(push, ms == null ? 1500 : ms);
+  const g=generation;
+  timer=setTimeout(()=>push(g),ms);
 }
+export function syncNow() {
+  clearTimeout(timer);relireLogs=true;
+  return push(generation);
+}
+export function choisir(cote) {
+  if(!arbitrage)return;
+  const valide=v=>v==='ici'||v==='distant';
+  if(Array.isArray(cote)){
+    if(cote.length!==arbitrage.nombre||!Array.from(cote).every(valide))return;
+    arbitrage.choix=cote.slice();
+  }else if(valide(cote))arbitrage.choix=cote;
+  else return;
+  return syncNow();
+}
+const copier = o => JSON.parse(JSON.stringify(o));
+const attendre = () => Object.assign(new Error('Des modifications sont arrivées. Nouvelle lecture en cours.'),{nouvelleLecture:true});
 
-export function syncNow() { if (!uid) return Promise.resolve(); return push(); }
-
-/* Première synchro après connexion : on réunit ce qui est sur l'appareil et dans le cloud. */
-async function firstSync() {
-  const S = A.get();
-  const [snap, rl] = await Promise.all([getDoc(P.state()), getDocs(P.logs())]);
-  const del = S.delLogs || [];
-  const have = {}; S.logs.forEach((l) => { have[l.id] = 1; });
-  let added = 0;
-  rl.forEach((d) => {
-    if (have[d.id] || del.indexOf(d.id) >= 0) return;
-    try { const l = JSON.parse(d.data().json); l.sync = 1; S.logs.push(l); added++; } catch (e) { /* document illisible : ignoré */ }
-  });
-  if (added) S.logs.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-  if (snap.exists()) {
-    const r = snap.data();
-    // Appareil jamais synchronisé : le cloud fait foi pour le programme et les réglages.
-    const adopt = !S.syncedAt || (!S.dirty && r.updatedAt > (S.updatedAt || 0)) || (S.dirty && r.updatedAt > (S.updatedAt || 0) && r.device !== DEV);
-    if (adopt) { if (S.syncedAt && A.snap) A.snap('avant synchronisation'); applyRemote(S, r); }
-    else S.dirty = true;
-  } else {
-    S.dirty = true;
+function lireLog(d) {
+  const l=A.verifierLog(JSON.parse(d.data().json));
+  if(l.id!==d.id)throw new Error('Identifiant de séance incohérent');
+  return A.sansSync(l);
+}
+function preparerFusion(s,r,distants,choix) {
+  const ici=A.partage(s), base=s.syncBase || origineLocale;
+  let part=ici, conflits=[];
+  if(!r && (s.syncBase||s.syncedAt))throw new Error('État distant absent. Copie locale conservée.');
+  if(r) {
+    const autre=A.partage(A.verifierEtat(JSON.parse(r.json)));
+    if(!s.dirty) part=s.syncBase&&A.meme(s.syncBase,autre)?ici:autre;
+    else if(base) {
+      const o=A.fusionTrois(base,ici,autre,choix);
+      part=o.valeur;conflits=o.conflits;
+    } else if(!A.meme(ici,autre)) {
+      conflits.push({champ:'Première synchronisation du programme et des réglages',ici,distant:autre});
+      part=(Array.isArray(choix)?choix[0]:choix)==='ici'?ici:autre;
+    }
+    // Une sauvegarde ancienne ne peut pas annuler un retrait déjà confirmé.
+    part={...part,removedLogs:{...ici.removedLogs,...autre.removedLogs}};
   }
-  S.logs.forEach((l) => { if (l.sync === undefined) l.sync = 0; });
-  A.replace(S);
-  await pullIdeas();
-  await push(true);
+  const o=A.reunir(part,s);
+  const locaux=new Map(s.logs.map(l=>[l.id,l]));
+  const retraits=new Set(s.delLogs||[]);
+  const avant=s.logBefore||{};
+  const journal=[],ecritures=[];
+  for(const id of new Set([...locaux.keys(),...distants.keys(),...retraits])) {
+    if(!A.idValide(id))throw new Error('Identifiant de séance non reconnu');
+    const l=locaux.get(id), autre=distants.get(id), local=l&&A.sansSync(l);
+    const retire=!!o.removedLogs?.[id] && !autre;
+    const effacer=retraits.has(id);
+    const collision=effacer ? autre&&!A.meme(avant[id],autre) :
+      l&&!l.sync&&(retire || (autre&&!A.meme(local,autre)&&!A.meme(avant[id],autre)));
+    if(collision){
+      const decision=Array.isArray(choix)?choix[conflits.length]:choix;
+      conflits.push({champ:'Journal',avant:avant[id],ici:local,distant:autre});
+      if(decision!=='ici'){
+        if(autre){journal.push({...autre,sync:1});delete o.removedLogs[id]}
+        continue;
+      }
+    }
+    if(effacer){
+      if(autre)ecritures.push({id,avant:autre});
+      continue;
+    }
+    if(l&&!l.sync){
+      if(retire)delete o.removedLogs[id];
+      if(!A.meme(local,autre))ecritures.push({id,avant:autre,log:local});
+      journal.push({...l,sync:1});
+    }else if(autre)journal.push({...autre,sync:1});
+    else if(l&&!retire)journal.push(l); // L'absence seule ne prouve aucune suppression.
+  }
+  o.logs=journal.sort((a,b)=>a.date.localeCompare(b.date));
+  o.delLogs=[];o.logBefore={};
+  if(conflits.length&&!choix)return {conflits};
+  const pret=A.preparerEtat(o);
+  return {conflits,pret,ecritures};
 }
 
-function applyRemote(S, r) {
-  let c;
-  try { c = JSON.parse(r.json); } catch (e) { return; }
-  const keep = { logs: S.logs, live: S.live, free: S.free || null, resume: S.resume || null, delLogs: S.delLogs || [], lastBackup: S.lastBackup, syncedAt: Date.now() };
-  Object.keys(S).forEach((k) => { if (LOCAL_ONLY.indexOf(k) < 0) delete S[k]; });
-  Object.assign(S, c, keep, { updatedAt: r.updatedAt, dirty: false });
+// Lecture puis écriture conditionnelle. Si un autre appareil gagne entre les deux,
+// on recommence la fusion complète, sans réutiliser une décision devenue ancienne.
+async function synchroniser(g) {
+  const s=copier(A.get()), initial=JSON.stringify(s), ref=P.state();
+  const ids=s.logs.filter(x=>!x.sync).map(x=>x.id).concat(s.delLogs||[]);
+  const tout=premiere||relireLogs||!!arbitrage;
+  relireLogs=false;
+  const snap=await getDocFromServer(ref);
+  verifierSession(g);
+  const r=snap.exists()?snap.data():null;
+  const distants=new Map();
+  if(tout || (r&&!A.meme(JSON.parse(r.json).removedLogs,s.syncBase?.removedLogs))){
+    const liste=await getDocsFromServer(P.logs());
+    liste.forEach(d=>distants.set(d.id,lireLog(d)));
+  }else{
+    for(const id of new Set(ids)){
+      verifierSession(g);
+      const d=await getDocFromServer(P.log(id));
+      if(d.exists())distants.set(id,lireLog(d));
+    }
+  }
+  const intact=()=>{
+    verifierSession(g);
+    if(A.occupe() || initial!==JSON.stringify(A.get()))throw attendre();
+  };
+  intact();
+  const empreinte=JSON.stringify([initial,r,[...distants]]);
+  const choix=arbitrage?.empreinte===empreinte?arbitrage.choix:null;
+  const {pret,ecritures,conflits}=preparerFusion(s,r,distants,choix);
+  if(conflits.length&&!choix){
+    arbitrage={empreinte,nombre:conflits.length};A.etatConflit(conflits);
+    status('conflit');return false;
+  }
+  const part=A.partage(pret);
+  // Un appareil sans modification ne republie jamais un état reçu, même après migration.
+  const ecrire=!r||!!s.dirty;
+  const json=JSON.stringify(part);
+  if(ecrire&&A.octets(json)>MAX_DOC)throw new Error('Programme trop volumineux. Exporte tes données.');
+  const changements=!A.meme(part,A.partage(s)) || !A.meme(pret.logs.map(A.sansSync),s.logs.map(A.sansSync));
+  if(changements || choix){
+    await A.snap('avant synchronisation');
+    intact();
+  }
+  if((choix==='ici'||(Array.isArray(choix)&&choix.includes('ici')))&&r) {
+    // Conserver aussi la version qui va être remplacée sur le serveur.
+    const copie={...A.partage(JSON.parse(r.json)),logs:[...distants.values()]};
+    await A.snap('avant arbitrage · autre appareil',copie);
+    intact();
+  }
+  const date=Math.max(Date.now(),(Number(r?.updatedAt)||0)+1);
+  if(ecrire||ecritures.length){
+    // Les très grands imports sont envoyés en plusieurs transactions idempotentes.
+    // Les suppressions et leurs marqueurs ne sont validés que dans la dernière.
+    const ajouts=ecritures.filter(x=>x.log), suppressions=ecritures.filter(x=>!x.log);
+    if(suppressions.length>350)throw new Error('Trop de retraits simultanés. Exporte une copie.');
+    const lots=[];
+    while(ajouts.length)lots.push(ajouts.splice(0,80));
+    if(!lots.length||suppressions.length)lots.push(suppressions);
+    for(const [i,lot] of lots.entries()){
+      intact();
+      const lignes=lot.map(x=>({...x,ref:P.log(x.id)}));
+      await runTransaction(db,async tx=>{
+        const courant=await tx.get(ref);
+        if(!A.meme(courant.exists()?courant.data():null,r))throw attendre();
+        const copies=await Promise.all(lignes.map(x=>tx.get(x.ref)));
+        intact();
+        lignes.forEach(({ref,log,avant},k)=>{
+          if(!A.meme(copies[k].exists()?lireLog(copies[k]):undefined,avant))throw attendre();
+          if(!log){tx.delete(ref);return}
+          const texte=JSON.stringify(log);
+          if(A.octets(texte)>MAX_DOC)throw new Error('Séance trop volumineuse. Exporte une copie.');
+          tx.set(ref,{json:texte,date:log.date,name:log.name,updatedAt:date});
+        });
+        if(ecrire && i===lots.length-1)tx.set(ref,{json,updatedAt:date,device:DEV,v:A.version});
+      });
+    }
+  }
+  intact();
+  pret.syncBase=ecrire?copier(part):A.partage(JSON.parse(r.json));
+  pret.syncedAt=Date.now();pret.updatedAt=ecrire?date:r.updatedAt;
+  pret.dirty=false;
+  arbitrage=null;A.etatConflit(null);
+  if(changements)A.replace(pret);
+  else {
+    // Garder les références et le focus des champs à l'écran.
+    Object.assign(A.get(),{syncBase:pret.syncBase,updatedAt:pret.updatedAt,syncedAt:pret.syncedAt,
+      dirty:false,logs:pret.logs,delLogs:[],logBefore:{}});
+    if(!A.saveLocal())throw new Error('Stockage local indisponible');
+  }
+  return true;
 }
 
-async function pullIdeas() {
+async function copieQuotidienne(g) {
+  const s=A.get(), cle=A.dayKey()+'_'+DEV;
+  if(s.lastBackup===cle)return;
+  const ref=P.backup(cle);
+  const json=JSON.stringify({core:A.partage(s),logs:s.logs.map(A.sansSync)});
+  if(A.octets(json)>MAX_DOC){
+    s.backupWarning='Copie complète trop volumineuse pour le cloud. Exporte un fichier depuis tes réglages.';
+    A.saveLocal();return;
+  }
+  const projet={json,at:Date.now(),v:A.version};
+  const cree=await runTransaction(db,async tx=>{
+    const d=await tx.get(ref);verifierSession(g);
+    if(d.exists())return false;
+    tx.set(ref,projet);return true;
+  });
+  verifierSession(g);
+  A.get().lastBackup=cle;delete A.get().backupWarning;A.saveLocal();
+  if(cree)pruneBackups(g).catch(()=>{});
+}
+
+async function push(g) {
+  if(!sessionValide(g))return;
+  if(busy){aRelancer=true;return}
+  if(!navigator.onLine){status('offline');return}
+  if(!A.ecran()&&A.occupe()){
+    status('attente');
+    schedule(5000);return;
+  }
+  busy=true;status('sync');
+  try{
+    if(A.ecran()){
+      const [d,q]=await Promise.all([getDocFromServer(P.state()),getDocsFromServer(P.logs())]);
+      verifierSession(g);
+      if(d.exists()){
+        const part=A.partage(A.verifierEtat(JSON.parse(d.data().json))),logs=[];
+        q.forEach(x=>logs.push(lireLog(x)));
+        A.afficherEcran(part,logs.sort((a,b)=>a.date.localeCompare(b.date)));
+      }
+      if(premiere){premiere=false;listen(g)}
+      status('ok',{at:Date.now()});return;
+    }
+    if(!await synchroniser(g))return;
+    if(premiere){premiere=false;listen(g);await pullIdeas(g)}
+    verifierSession(g);
+    await copieQuotidienne(g);
+    verifierSession(g);
+    await pushIdeas(g);
+    verifierSession(g);
+    status(A.get().dirty?'attente':'ok',{at:Date.now()});
+  }catch(e){
+    relireLogs=true;
+    if(!sessionValide(g))return;
+    if(e.nouvelleLecture)aRelancer=true;
+    else {status('err',{msg:errText(e)});schedule(30000)}
+  }finally{
+    busy=false;
+    if(aRelancer){aRelancer=false;schedule(250)}
+  }
+}
+function listen(g) {
+  if(ecoute||!sessionValide(g))return;
+  ecoute=true;
+  const erreur=e=>{if(sessionValide(g)){status('err',{msg:errText(e)});schedule(30000)}};
+  unsubs.push(onSnapshot(P.state(),snap=>{
+    if(!sessionValide(g)||!snap.exists()||snap.metadata.hasPendingWrites||snap.metadata.fromCache)return;
+    const r=snap.data();
+    if(A.ecran()||r.device!==DEV || r.updatedAt!==A.get().updatedAt)schedule(120);
+  },erreur));
+  unsubs.push(onSnapshot(P.logs(),qs=>{
+    if(!sessionValide(g)||qs.metadata.hasPendingWrites||qs.metadata.fromCache)return;
+    if(qs.docChanges().length)relire();
+  },erreur));
+}
+
+async function pullIdeas(g) {
   try {
     const qs = await getDocs(P.ideas());
     const local = await A.ideas.all();
     const have = {}; local.forEach((x) => { have[x.id] = 1; });
     const adds = [];
-    qs.forEach((d) => { if (!have[d.id]) adds.push(Object.assign({}, d.data(), { cloud: true })); });
-    for (const x of adds) await A.ideas.put(x);
+    qs.forEach((d) => { const x=d.data();
+      if (A.idValide(d.id) && !have[d.id] && ['text','ctx','ts'].every(k=>typeof x[k]==='string') && Array.isArray(x.imgs))
+        adds.push({...x,id:d.id,cloud:true}); });
+    for (const x of adds) { verifierSession(g);await A.ideas.put(x) }
     if (adds.length) A.ideas.reload();
   } catch (e) { /* les idées se rattraperont à la prochaine synchro */ }
 }
 
-/* Envoi vers le cloud de tout ce qui n'y est pas encore. */
-async function push(force) {
-  if (!uid) return;
-  if (busy) { schedule(1500); return; }
-  if (!navigator.onLine) { status('offline'); return; }
-  busy = true;
-  status('sync');
-  const S = A.get();
-  const u0 = S.updatedAt;
-  try {
-    const ops = [];
-    if (S.dirty || force) ops.push(['set', P.state(), { json: JSON.stringify(core(S)), updatedAt: S.updatedAt || Date.now(), device: DEV, v: A.version }]);
-    const pend = S.logs.filter((l) => !l.sync);
-    pend.forEach((l) => ops.push(['set', P.log(l.id), { json: JSON.stringify(cleanLog(l)), date: l.date, name: l.name || '', updatedAt: Date.now() }]));
-    const dels = (S.delLogs || []).slice();
-    dels.forEach((id) => ops.push(['del', P.log(id)]));
-    // Copie de sécurité complète : une par jour et par appareil, jamais réécrite (un appareil en retard ne peut pas écraser la bonne).
-    const wk = A.dayKey() + '_' + DEV;
-    let bk = false;
-    if (S.lastBackup !== wk) {
-      const j = JSON.stringify({ core: core(S), logs: S.logs.map(cleanLog) });
-      if (j.length < MAX_DOC) { ops.push(['set', P.backup(wk), { json: j, at: Date.now(), v: A.version }]); bk = true; }
-    }
-    for (let i = 0; i < ops.length; i += 400) {
-      const b = writeBatch(db);
-      ops.slice(i, i + 400).forEach((o) => { if (o[0] === 'set') b.set(o[1], o[2]); else b.delete(o[1]); });
-      await b.commit();
-    }
-    const S2 = A.get();
-    if (S2.updatedAt === u0) S2.dirty = false;
-    pend.forEach((l) => { l.sync = 1; });
-    S2.delLogs = (S2.delLogs || []).filter((id) => dels.indexOf(id) < 0);
-    if (bk) { S2.lastBackup = wk; pruneBackups().catch(() => {}); }
-    S2.syncedAt = Date.now();
-    A.saveLocal();
-    await pushIdeas();
-    status('ok', { at: Date.now() });
-  } catch (e) {
-    status('err', { msg: errText(e) });
-    clearTimeout(timer); timer = setTimeout(push, 30000); // nouvel essai automatique
-  } finally {
-    busy = false;
-    const S3 = A.get();
-    if (S3.dirty && S3.updatedAt !== u0) schedule(1500);
-  }
-}
-
-async function pushIdeas() {
+async function pushIdeas(g) {
   const all = await A.ideas.all();
   for (const x of all) {
+    verifierSession(g);
     if (x.cloud) continue;
     const o = Object.assign({}, x);
     delete o.cloud;
     // Si les captures dépassent la taille d'un document, on retire les dernières.
-    while (o.imgs && o.imgs.length && JSON.stringify(o).length > MAX_DOC) o.imgs = o.imgs.slice(0, -1);
+    while (o.imgs && o.imgs.length && A.octets(JSON.stringify(o)) > MAX_DOC) o.imgs = o.imgs.slice(0, -1);
     await setDoc(P.idea(x.id), o);
     x.cloud = true;
     await A.ideas.put(x);
@@ -211,9 +405,10 @@ async function pushIdeas() {
 /* Séance en direct : le téléphone publie, l'écran de la salle écoute. */
 let liveTimer = null, liveLast = '';
 export function pushLive(sum) {
-  if (!uid) return;
-  clearTimeout(liveTimer);
+  if (!sessionValide(generation)) return;
+  const g=generation; clearTimeout(liveTimer);
   liveTimer = setTimeout(() => {
+    if(!sessionValide(g)||A.ecran())return;
     const j = JSON.stringify(sum);
     if (j === liveLast) return;
     liveLast = j;
@@ -231,12 +426,14 @@ async function measureOffset() {
   } catch (e) { offset = 0; }
 }
 export function watchLive(cb) {
-  if (!uid) return () => {};
+  if (!sessionValide(generation)) return () => {};
   measureOffset();
+  const g=generation;
   const u = onSnapshot(P.live(), (snap) => {
-    if (!snap.exists() || snap.metadata.hasPendingWrites) return;
+    if (!sessionValide(g) || !snap.exists() || snap.metadata.hasPendingWrites) return;
     const d = snap.data();
     let o; try { o = JSON.parse(d.json); } catch (e) { return; }
+    if (!o || typeof o !== 'object' || (o.left != null && !Number.isFinite(o.left))) return;
     const at = d.at && d.at.toMillis ? d.at.toMillis() - offset : Date.now();
     o.endLocal = o.left ? at + o.left : 0; // fin du repos, exprimée avec l'horloge de cet appareil
     o.fromDev = d.dev;
@@ -245,40 +442,28 @@ export function watchLive(cb) {
   unsubs.push(u);
   return u;
 }
-export function isSignedIn() { return !!uid; }
-
-function listen() {
-  unsubs.push(onSnapshot(P.state(), (snap) => {
-    if (!snap.exists() || snap.metadata.hasPendingWrites) return;
-    const r = snap.data(), S = A.get();
-    if (r.device === DEV || S.dirty || S.live || S.free) return;
-    if (r.updatedAt > (S.updatedAt || 0)) { if (A.snap) A.snap('avant synchronisation'); applyRemote(S, r); A.replace(S); }
-  }, () => {}));
-  unsubs.push(onSnapshot(P.logs(), (qs) => {
-    if (qs.metadata.hasPendingWrites) return;
-    const S = A.get();
-    let ch = false;
-    qs.docChanges().forEach((c) => {
-      const i = S.logs.findIndex((l) => l.id === c.doc.id);
-      if (c.type === 'removed') { if (i >= 0) { S.logs.splice(i, 1); ch = true; } return; }
-      if (i >= 0 || (S.delLogs || []).indexOf(c.doc.id) >= 0) return;
-      try { const l = JSON.parse(c.doc.data().json); l.sync = 1; S.logs.push(l); ch = true; } catch (e) { /* ignoré */ }
-    });
-    if (ch) { S.logs.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0)); A.replace(S); }
-  }, () => {}));
-}
+export function isSignedIn() { return sessionValide(generation); }
 
 export async function delIdea(id) {
-  if (!uid) return;
+  if (!sessionValide(generation)) return;
+  const g=generation;
   const { deleteDoc } = await import('https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js');
+  verifierSession(g);
   await deleteDoc(P.idea(id));
 }
 
 /* Copies de sécurité : on garde 14 jours de copies quotidiennes, et celle du lundi pendant 6 mois. */
 function bkDate(id) { return String(id).slice(0, 10); }
-async function pruneBackups() {
+async function pruneBackups(g) {
+  // Seule l'heure du serveur peut déclencher une purge.
+  verifierSession(g);
+  const ping=P.ping();
+  await setDoc(ping,{t:serverTimestamp()});
+  const heure=(await getDocFromServer(ping)).data()?.t?.toMillis();
+  verifierSession(g);
+  if(!Number.isFinite(heure))return;
   const qs = await getDocs(P.backups());
-  const now = Date.now(), del = [];
+  const now = heure, del = [];
   qs.forEach((d) => {
     const t = Date.parse(bkDate(d.id) + 'T12:00:00');
     if (isNaN(t)) return;
@@ -286,19 +471,22 @@ async function pruneBackups() {
     if (age > 180 || (age > 14 && !monday)) del.push(d.id);
   });
   for (let i = 0; i < del.length; i += 400) {
+    verifierSession(g);
     const b = writeBatch(db);
     del.slice(i, i + 400).forEach((id) => b.delete(P.backup(id)));
     await b.commit();
   }
 }
 export async function listBackups() {
-  if (!uid) return [];
-  const qs = await getDocs(P.backups()), out = [];
-  qs.forEach((d) => { const x = d.data(); out.push({ id: d.id, date: bkDate(d.id), at: x.at || 0, v: x.v || '', size: (x.json || '').length, here: String(d.id).slice(11) === DEV }); });
+  if (!sessionValide(generation)) return [];
+  const g=generation,qs = await getDocs(P.backups()), out = [];
+  verifierSession(g);
+  qs.forEach((d) => { const x = d.data(); out.push({ id: d.id, date: bkDate(d.id), at: x.at || 0, v: x.v || '', size: A.octets(x.json || ''), here: String(d.id).slice(11) === DEV }); });
   return out.sort((a, b) => (b.at || 0) - (a.at || 0));
 }
 export async function getBackup(id) {
-  if (!uid) return null;
-  const d = await getDoc(P.backup(id));
+  if (!sessionValide(generation)) return null;
+  const g=generation,d = await getDoc(P.backup(id));
+  verifierSession(g);
   return d.exists() ? JSON.parse(d.data().json) : null;
 }

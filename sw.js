@@ -1,6 +1,8 @@
 /* Mon Sport : fonctionnement hors connexion */
-const VERSION = 'sport-v0.17.0';
+const VERSION = 'sport-v0.18.1';
 const FILES = ['./', 'index.html', 'cloud.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
+const BASE = new URL('./', self.location.href);
+const dansSport = (url) => url.origin === BASE.origin && url.pathname.startsWith(BASE.pathname);
 const SDK = 'https://www.gstatic.com/firebasejs/';
 
 self.addEventListener('install', (e) => {
@@ -30,14 +32,15 @@ self.addEventListener('fetch', (e) => {
     }))));
     return;
   }
-  if (url.origin !== location.origin) return;
+  if (!dansSport(url) || !FILES.some(f => new URL(f, BASE).pathname === url.pathname)) return;
 
   // Fichiers de l'appli : d'abord le réseau (pour avoir la dernière version), le cache si pas de réseau.
   e.respondWith(
     caches.open(VERSION).then((cache) =>
       Promise.race([fetch(req, { cache: 'no-cache' }), timeout(4000)])
         .then((res) => {
-          if (res && res.ok) cache.put(req, res.clone());
+          if (!res.ok) return cache.match(req, { ignoreSearch: true }).then(hit => hit || res);
+          if (!res.redirected) cache.put(new URL(url.pathname, BASE).href, res.clone()).catch(() => {});
           return res;
         })
         .catch(() => cache.match(req, { ignoreSearch: true }).then((hit) => hit || fetch(req)))
@@ -49,7 +52,7 @@ self.addEventListener('fetch', (e) => {
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();
   e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((cs) => {
-    for (const c of cs) { if ('focus' in c) return c.focus(); }
+    for (const c of cs) { if (dansSport(new URL(c.url)) && 'focus' in c) return c.focus(); }
     return self.clients.openWindow('./');
   }));
 });
