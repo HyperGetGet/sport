@@ -56,7 +56,8 @@ function errText(e) {
 let generation=0, premiere=true, relireLogs=true, aRelancer=false, ecoute=false;
 // 0.20.1 : un envoi qui ne répond plus depuis 2 min (réseau mobile coupé en plein échange) ne bloque plus
 // la synchronisation jusqu'au redémarrage de l'appli. Les écritures restent des transactions conditionnelles.
-let busyDepuis=0, tour=0;
+let busyDepuis=0, tour=0, relances=0;
+const RELANCES_MAX=12; // au-delà, pause de 30 s au lieu de relire 4 fois par seconde (quota Firestore)
 const BLOQUE_MS=120000;
 let arbitrage=null, origineLocale=null;
 function sessionValide(g) {
@@ -351,12 +352,13 @@ async function push(g) {
     verifierSession(g);
     await pushIdeas(g);
     verifierSession(g);
+    relances=0;
     status(A.get().dirty?'attente':'ok',{at:Date.now()});
   }catch(e){
     relireLogs=true;
     if(!sessionValide(g))return;
-    if(e.nouvelleLecture)aRelancer=true;
-    else {status('err',{msg:errText(e)});schedule(30000)}
+    if(e.nouvelleLecture&&++relances<=RELANCES_MAX)aRelancer=true;
+    else {relances=0;status('err',{msg:e.nouvelleLecture?'Synchronisation retardée : nouvel essai dans 30 s':errText(e)});schedule(30000)}
   }finally{
     if(ceTour===tour){
       busy=false;
