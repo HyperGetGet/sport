@@ -54,6 +54,10 @@ function errText(e) {
 }
 
 let generation=0, premiere=true, relireLogs=true, aRelancer=false, ecoute=false;
+// 0.20.1 : un envoi qui ne répond plus depuis 2 min (réseau mobile coupé en plein échange) ne bloque plus
+// la synchronisation jusqu'au redémarrage de l'appli. Les écritures restent des transactions conditionnelles.
+let busyDepuis=0, tour=0;
+const BLOQUE_MS=120000;
 let arbitrage=null, origineLocale=null;
 function sessionValide(g) {
   return !!uid && g===generation && !A.bloque() && (!A.get().cloudOwner || A.get().cloudOwner===uid);
@@ -320,13 +324,14 @@ async function copieQuotidienne(g) {
 
 async function push(g) {
   if(!sessionValide(g))return;
-  if(busy){aRelancer=true;return}
+  if(busy&&Date.now()-busyDepuis<BLOQUE_MS){aRelancer=true;return}
+  if(busy)relireLogs=true; // envoi précédent sans réponse : on repart d'une lecture complète
   if(!navigator.onLine){status('offline');return}
   if(!A.ecran()&&A.occupe()){
     status('attente');
     schedule(5000);return;
   }
-  busy=true;status('sync');
+  busy=true;busyDepuis=Date.now();const ceTour=++tour;status('sync');
   try{
     if(A.ecran()){
       const [d,q]=await Promise.all([getDocFromServer(P.state()),getDocsFromServer(P.logs())]);
@@ -353,8 +358,10 @@ async function push(g) {
     if(e.nouvelleLecture)aRelancer=true;
     else {status('err',{msg:errText(e)});schedule(30000)}
   }finally{
-    busy=false;
-    if(aRelancer){aRelancer=false;schedule(250)}
+    if(ceTour===tour){
+      busy=false;
+      if(aRelancer){aRelancer=false;schedule(250)}
+    }
   }
 }
 function listen(g) {
