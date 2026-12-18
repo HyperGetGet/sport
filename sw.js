@@ -1,5 +1,5 @@
 /* Mon Sport : fonctionnement hors connexion */
-const VERSION = 'sport-v0.18.1';
+const VERSION = 'sport-v0.19.1';
 const FILES = ['./', 'index.html', 'cloud.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 const BASE = new URL('./', self.location.href);
 const dansSport = (url) => url.origin === BASE.origin && url.pathname.startsWith(BASE.pathname);
