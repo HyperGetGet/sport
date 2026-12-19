@@ -56,12 +56,15 @@ function errText(e) {
 let generation=0, premiere=true, relireLogs=true, aRelancer=false, ecoute=false;
 // 0.20.1 : un envoi qui ne répond plus depuis 2 min (réseau mobile coupé en plein échange) ne bloque plus
 // la synchronisation jusqu'au redémarrage de l'appli. Les écritures restent des transactions conditionnelles.
-let busyDepuis=0, tour=0, relances=0;
-const RELANCES_MAX=12; // au-delà, pause de 30 s au lieu de relire 4 fois par seconde (quota Firestore)
+let busyDepuis=0, tour=0, echeance=null, relances=0, pauseJusqua=0;
+const RELANCES_MAX=12, PAUSE_MS=30000;
 const BLOQUE_MS=120000;
 let arbitrage=null, origineLocale=null;
 function sessionValide(g) {
-  return !!uid && g===generation && !A.bloque() && (!A.get().cloudOwner || A.get().cloudOwner===uid);
+  // Les écouteurs suivent le compte. Une opération asynchrone suit aussi
+  // le numéro de sa tentative, pour ignorer les retours devenus obsolètes.
+  const courant=typeof g==='number'?g===generation:g.connexion===generation&&g.tour===tour;
+  return !!uid && courant && !A.bloque() && (!A.get().cloudOwner || A.get().cloudOwner===uid);
 }
 function verifierSession(g) {
   if(!sessionValide(g)) throw new Error('Synchronisation interrompue');
@@ -69,6 +72,8 @@ function verifierSession(g) {
 function relire() { relireLogs=true; schedule(200); }
 function changerCompte(u) {
   const g=++generation;
+  relances=0;pauseJusqua=0;
+  clearTimeout(echeance);echeance=null;tour++;busy=false;aRelancer=false;
   clearTimeout(timer);clearTimeout(liveTimer);liveLast='';
   unsubs.forEach(f=>f());unsubs=[];
   ecoute=false;premiere=true;relireLogs=true;arbitrage=null;A.etatConflit(null);
@@ -132,7 +137,7 @@ export function schedule(ms=1500) {
   if(!sessionValide(generation))return;
   clearTimeout(timer);
   const g=generation;
-  timer=setTimeout(()=>push(g),ms);
+  timer=setTimeout(()=>push(g),Math.max(ms,pauseJusqua-Date.now()));
 }
 export function syncNow() {
   clearTimeout(timer);relireLogs=true;
@@ -151,6 +156,11 @@ export function choisir(cote) {
 const copier = o => JSON.parse(JSON.stringify(o));
 const attendre = () => Object.assign(new Error('Des modifications sont arrivées. Nouvelle lecture en cours.'),{nouvelleLecture:true});
 
+// Le champ json est une chaîne dans Firestore. Seul son contenu structuré
+// entre dans la comparaison. Les métadonnées restent toutes significatives.
+function etatComparable(r) {
+  return r==null?null:{...r,json:JSON.parse(r.json)};
+}
 function lireLog(d) {
   const l=A.verifierLog(JSON.parse(d.data().json));
   if(l.id!==d.id)throw new Error('Identifiant de séance incohérent');
@@ -214,15 +224,15 @@ function preparerFusion(s,r,distants,choix) {
 // Lecture puis écriture conditionnelle. Si un autre appareil gagne entre les deux,
 // on recommence la fusion complète, sans réutiliser une décision devenue ancienne.
 async function synchroniser(g) {
-  const s=copier(A.get()), initial=JSON.stringify(s), ref=P.state();
+  const s=copier(A.get()), initial=A.canonique(s), ref=P.state();
   const ids=s.logs.filter(x=>!x.sync).map(x=>x.id).concat(s.delLogs||[]);
   const tout=premiere||relireLogs||!!arbitrage;
   relireLogs=false;
   const snap=await getDocFromServer(ref);
   verifierSession(g);
-  const r=snap.exists()?snap.data():null;
+  const r=snap.exists()?snap.data():null, comparable=etatComparable(r);
   const distants=new Map();
-  if(tout || (r&&!A.meme(JSON.parse(r.json).removedLogs,s.syncBase?.removedLogs))){
+  if(tout || (r&&!A.meme(comparable.json.removedLogs,s.syncBase?.removedLogs))){
     const liste=await getDocsFromServer(P.logs());
     liste.forEach(d=>distants.set(d.id,lireLog(d)));
   }else{
@@ -234,14 +244,15 @@ async function synchroniser(g) {
   }
   const intact=()=>{
     verifierSession(g);
-    if(A.occupe() || initial!==JSON.stringify(A.get()))throw attendre();
+    if(A.occupe() || initial!==A.canonique(A.get()))throw attendre();
   };
   intact();
-  const empreinte=JSON.stringify([initial,r,[...distants]]);
-  const choix=arbitrage?.empreinte===empreinte?arbitrage.choix:null;
+  // Trier le résultat de la requête par identifiant, jamais les séries d'une séance.
+  const empreinte=()=>A.canonique([initial,comparable,Object.fromEntries(distants)]);
+  const choix=arbitrage&&arbitrage.empreinte===empreinte()?arbitrage.choix:null;
   const {pret,ecritures,conflits}=preparerFusion(s,r,distants,choix);
   if(conflits.length&&!choix){
-    arbitrage={empreinte,nombre:conflits.length};A.etatConflit(conflits);
+    arbitrage={empreinte:empreinte(),nombre:conflits.length};A.etatConflit(conflits);
     status('conflit');return false;
   }
   const part=A.partage(pret);
@@ -274,7 +285,7 @@ async function synchroniser(g) {
       const lignes=lot.map(x=>({...x,ref:P.log(x.id)}));
       await runTransaction(db,async tx=>{
         const courant=await tx.get(ref);
-        if(!A.meme(courant.exists()?courant.data():null,r))throw attendre();
+        if(!A.meme(courant.exists()?etatComparable(courant.data()):null,comparable))throw attendre();
         const copies=await Promise.all(lignes.map(x=>tx.get(x.ref)));
         intact();
         lignes.forEach(({ref,log,avant},k)=>{
@@ -325,6 +336,7 @@ async function copieQuotidienne(g) {
 
 async function push(g) {
   if(!sessionValide(g))return;
+  if(Date.now()<pauseJusqua){schedule(pauseJusqua-Date.now());return}
   if(busy&&Date.now()-busyDepuis<BLOQUE_MS){aRelancer=true;return}
   if(busy)relireLogs=true; // envoi précédent sans réponse : on repart d'une lecture complète
   if(!navigator.onLine){status('offline');return}
@@ -332,7 +344,18 @@ async function push(g) {
     status('attente');
     schedule(5000);return;
   }
-  busy=true;busyDepuis=Date.now();const ceTour=++tour;status('sync');
+  busy=true;busyDepuis=Date.now();
+  const connexion=g,ceTour=++tour;
+  g={connexion,tour:ceTour};
+  // Une alarme distincte du délai des modifications locales. Elle reste armée
+  // même si aucun clic, changement d'onglet ou retour du réseau ne survient.
+  clearTimeout(echeance);
+  echeance=setTimeout(()=>{
+    if(ceTour!==tour||!busy||connexion!==generation)return;
+    ++tour;busy=false;aRelancer=false;relireLogs=true;
+    push(connexion);
+  },BLOQUE_MS);
+  status('sync');
   try{
     if(A.ecran()){
       const [d,q]=await Promise.all([getDocFromServer(P.state()),getDocsFromServer(P.logs())]);
@@ -342,26 +365,33 @@ async function push(g) {
         q.forEach(x=>logs.push(lireLog(x)));
         A.afficherEcran(part,logs.sort((a,b)=>a.date.localeCompare(b.date)));
       }
-      if(premiere){premiere=false;listen(g)}
+      if(premiere){premiere=false;listen(connexion)}
       status('ok',{at:Date.now()});return;
     }
-    if(!await synchroniser(g))return;
-    if(premiere){premiere=false;listen(g);await pullIdeas(g)}
+    if(!await synchroniser(g)){if(sessionValide(g))relances=0;return}
+    verifierSession(g);
+    if(premiere){premiere=false;listen(connexion);await pullIdeas(g)}
     verifierSession(g);
     await copieQuotidienne(g);
     verifierSession(g);
     await pushIdeas(g);
     verifierSession(g);
-    relances=0;
+    relances=0;pauseJusqua=0;
     status(A.get().dirty?'attente':'ok',{at:Date.now()});
   }catch(e){
-    relireLogs=true;
     if(!sessionValide(g))return;
+    relireLogs=true;
     if(e.nouvelleLecture&&++relances<=RELANCES_MAX)aRelancer=true;
-    else {relances=0;status('err',{msg:e.nouvelleLecture?'Synchronisation retardée : nouvel essai dans 30 s':errText(e)});schedule(30000)}
+    else {
+      // Ne pas laisser un écouteur ou le finally raccourcir la pause.
+      aRelancer=false;relances=0;
+      if(e.nouvelleLecture)pauseJusqua=Date.now()+PAUSE_MS;
+      status('err',{msg:e.nouvelleLecture?'Synchronisation retardée · nouvel essai dans 30 s':errText(e)});
+      schedule(PAUSE_MS);
+    }
   }finally{
     if(ceTour===tour){
-      busy=false;
+      clearTimeout(echeance);echeance=null;busy=false;
       if(aRelancer){aRelancer=false;schedule(250)}
     }
   }
@@ -391,7 +421,7 @@ async function pullIdeas(g) {
       if (A.idValide(d.id) && !have[d.id] && ['text','ctx','ts'].every(k=>typeof x[k]==='string') && Array.isArray(x.imgs))
         adds.push({...x,id:d.id,cloud:true}); });
     for (const x of adds) { verifierSession(g);await A.ideas.put(x) }
-    if (adds.length) A.ideas.reload();
+    if (adds.length&&sessionValide(g)) A.ideas.reload();
   } catch (e) { /* les idées se rattraperont à la prochaine synchro */ }
 }
 
@@ -405,6 +435,7 @@ async function pushIdeas(g) {
     // Si les captures dépassent la taille d'un document, on retire les dernières.
     while (o.imgs && o.imgs.length && A.octets(JSON.stringify(o)) > MAX_DOC) o.imgs = o.imgs.slice(0, -1);
     await setDoc(P.idea(x.id), o);
+    verifierSession(g);
     x.cloud = true;
     await A.ideas.put(x);
   }
@@ -418,7 +449,7 @@ export function pushLive(sum) {
   const g=generation; clearTimeout(liveTimer);
   liveTimer = setTimeout(() => {
     if(!sessionValide(g)||A.ecran())return;
-    const j = JSON.stringify(sum);
+    const j = A.canonique(sum);
     if (j === liveLast) return;
     liveLast = j;
     setDoc(P.live(), { json: j, at: serverTimestamp(), dev: DEV }).catch(() => { liveLast = ''; });
