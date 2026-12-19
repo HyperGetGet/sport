@@ -1,5 +1,5 @@
 /* Mon Sport : fonctionnement hors connexion */
-const VERSION = 'sport-v0.21.1';
+const VERSION = 'sport-v0.21.2';
 const FILES = ['./', 'index.html', 'cloud.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 const BASE = new URL('./', self.location.href);
 const dansSport = (url) => url.origin === BASE.origin && url.pathname.startsWith(BASE.pathname);
@@ -8,13 +8,26 @@ const SDK = 'https://www.gstatic.com/firebasejs/';
 const ILLUS = 'illus/';
 // 0.21.1 : les animations des exercices sont mises de côté à l'installation, sans bloquer si l'une manque,
 // pour être là à la salle même sans réseau.
-function illusEnCache(c) {
-  return fetch(new URL(ILLUS + 'manifeste.json', BASE), { cache: 'no-cache' })
-    .then((r) => (r.ok ? r.json() : {}))
-    .then((m) => Promise.allSettled(Object.values(m).flatMap((f) => Object.values(f))
-      .filter((n) => /^[a-z0-9]+_(bas|haut|muscles)\.webp$/.test(n))
-      .map((n) => c.add(new URL(ILLUS + n, BASE).href))))
-    .catch(() => {});
+// Certaines plateformes répondent par la page HTML (statut 200) pour un fichier absent.
+function estImage(r) {
+  return r && r.ok && !r.redirected && /^image\/webp\b/i.test(r.headers.get('content-type') || '');
+}
+async function illusEnCache(c) {
+  const ctrl = new AbortController();
+  const limite = setTimeout(() => ctrl.abort(), 15000);
+  const options = { cache: 'no-cache', signal: ctrl.signal };
+  try {
+    const r = await fetch(new URL(ILLUS + 'manifeste.json', BASE), options);
+    if (!r.ok || r.redirected) return;
+    const fichiers = Object.values(await r.json()).flatMap(f => Object.values(f));
+    await Promise.allSettled(fichiers.filter(n => /^[a-z0-9]+_(bas|haut|muscles)\.webp$/.test(n))
+      .map(async n => {
+        const url = new URL(ILLUS + n, BASE).href;
+        const image = await fetch(url, options);
+        if (estImage(image)) await c.put(url, image);
+      }));
+  } catch { /* Les illustrations sont facultatives au démarrage. */ }
+  finally { clearTimeout(limite); }
 }
 
 self.addEventListener('install', (e) => {
@@ -46,10 +59,16 @@ self.addEventListener('fetch', (e) => {
   }
   // Illustrations : la copie en cache d'abord (elles ne changent qu'avec une nouvelle version), sinon le réseau.
   if (dansSport(url) && url.pathname.startsWith(new URL(ILLUS, BASE).pathname) && /\.webp$/.test(url.pathname)) {
-    e.respondWith(caches.open(VERSION).then((c) => c.match(req, { ignoreSearch: true }).then((hit) => hit || fetch(req).then((res) => {
-      if (res && res.ok && !res.redirected) c.put(new URL(url.pathname, BASE).href, res.clone()).catch(() => {});
-      return res;
-    }))));
+    const reponse = caches.open(VERSION).then(async c => {
+      const hit = await c.match(req, { ignoreSearch: true });
+      if (estImage(hit)) return { image: hit };
+      const image = await fetch(req, { cache: 'no-cache' });
+      const ecriture = estImage(image)
+        ? c.put(new URL(url.pathname, BASE).href, image.clone()).catch(() => {}) : null;
+      return { image, ecriture };
+    });
+    e.respondWith(reponse.then(x => x.image));
+    e.waitUntil(reponse.then(x => x.ecriture).catch(() => {}));
     return;
   }
   if (!dansSport(url) || !FILES.some(f => new URL(f, BASE).pathname === url.pathname)) return;
