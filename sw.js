@@ -1,12 +1,24 @@
 /* Mon Sport : fonctionnement hors connexion */
-const VERSION = 'sport-v0.21.0';
+const VERSION = 'sport-v0.21.1';
 const FILES = ['./', 'index.html', 'cloud.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 const BASE = new URL('./', self.location.href);
 const dansSport = (url) => url.origin === BASE.origin && url.pathname.startsWith(BASE.pathname);
 const SDK = 'https://www.gstatic.com/firebasejs/';
 
+const ILLUS = 'illus/';
+// 0.21.1 : les animations des exercices sont mises de côté à l'installation, sans bloquer si l'une manque,
+// pour être là à la salle même sans réseau.
+function illusEnCache(c) {
+  return fetch(new URL(ILLUS + 'manifeste.json', BASE), { cache: 'no-cache' })
+    .then((r) => (r.ok ? r.json() : {}))
+    .then((m) => Promise.allSettled(Object.values(m).flatMap((f) => Object.values(f))
+      .filter((n) => /^[a-z0-9]+_(bas|haut|muscles)\.webp$/.test(n))
+      .map((n) => c.add(new URL(ILLUS + n, BASE).href))))
+    .catch(() => {});
+}
+
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES).then(() => illusEnCache(c))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
@@ -28,6 +40,14 @@ self.addEventListener('fetch', (e) => {
   if (req.url.startsWith(SDK)) {
     e.respondWith(caches.open('sport-sdk').then((c) => c.match(req).then((hit) => hit || fetch(req).then((res) => {
       if (res && res.ok) c.put(req, res.clone());
+      return res;
+    }))));
+    return;
+  }
+  // Illustrations : la copie en cache d'abord (elles ne changent qu'avec une nouvelle version), sinon le réseau.
+  if (dansSport(url) && url.pathname.startsWith(new URL(ILLUS, BASE).pathname) && /\.webp$/.test(url.pathname)) {
+    e.respondWith(caches.open(VERSION).then((c) => c.match(req, { ignoreSearch: true }).then((hit) => hit || fetch(req).then((res) => {
+      if (res && res.ok && !res.redirected) c.put(new URL(url.pathname, BASE).href, res.clone()).catch(() => {});
       return res;
     }))));
     return;

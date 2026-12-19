@@ -1,0 +1,92 @@
+{
+ "dcm": {
+  "bas": "dcm_bas.webp",
+  "haut": "dcm_haut.webp",
+  "muscles": "dcm_muscles.webp"
+ },
+ "rowp": {
+  "bas": "rowp_bas.webp",
+  "haut": "rowp_haut.webp",
+  "muscles": "rowp_muscles.webp"
+ },
+ "dips": {
+  "bas": "dips_bas.webp",
+  "haut": "dips_haut.webp",
+  "muscles": "dips_muscles.webp"
+ },
+ "tirv": {
+  "bas": "tirv_bas.webp",
+  "haut": "tirv_haut.webp",
+  "muscles": "tirv_muscles.webp"
+ },
+ "roue": {
+  "bas": "roue_bas.webp",
+  "haut": "roue_haut.webp",
+  "muscles": "roue_muscles.webp"
+ },
+ "devmil": {
+  "bas": "devmil_bas.webp",
+  "haut": "devmil_haut.webp",
+  "muscles": "devmil_muscles.webp"
+ },
+ "tri": {
+  "bas": "tri_bas.webp",
+  "haut": "tri_haut.webp",
+  "muscles": "tri_muscles.webp"
+ },
+ "curl": {
+  "bas": "curl_bas.webp",
+  "haut": "curl_haut.webp",
+  "muscles": "curl_muscles.webp"
+ },
+ "enr": {
+  "bas": "enr_bas.webp",
+  "haut": "enr_haut.webp",
+  "muscles": "enr_muscles.webp"
+ },
+ "lat": {
+  "bas": "lat_bas.webp",
+  "haut": "lat_haut.webp",
+  "muscles": "lat_muscles.webp"
+ },
+ "ois": {
+  "bas": "ois_bas.webp",
+  "haut": "ois_haut.webp",
+  "muscles": "ois_muscles.webp"
+ },
+ "legext": {
+  "bas": "legext_bas.webp",
+  "haut": "legext_haut.webp",
+  "muscles": "legext_muscles.webp"
+ },
+ "hip": {
+  "bas": "hip_bas.webp",
+  "haut": "hip_haut.webp",
+  "muscles": "hip_muscles.webp"
+ },
+ "legcurl": {
+  "bas": "legcurl_bas.webp",
+  "haut": "legcurl_haut.webp",
+  "muscles": "legcurl_muscles.webp"
+ },
+ "crunchsol": {
+  "bas": "crunchsol_bas.webp",
+  "haut": "crunchsol_haut.webp",
+  "muscles": "crunchsol_muscles.webp"
+ },
+ "gain": {
+  "bas": "gain_bas.webp",
+  "haut": "gain_haut.webp",
+  "muscles": "gain_muscles.webp"
+ },
+ "belt": {
+  "bas": "belt_bas.webp",
+  "haut": "belt_haut.webp",
+  "muscles": "belt_muscles.webp"
+ },
+ "mol": {
+  "bas": "mol_bas.webp",
+  "haut": "mol_haut.webp",
+  "muscles": "mol_muscles.webp"
+ }
+}
